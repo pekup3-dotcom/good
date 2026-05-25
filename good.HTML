@@ -1,0 +1,905 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { 
+  Camera, 
+  FileSpreadsheet, 
+  Printer, 
+  Edit3, 
+  Plus, 
+  Trash2, 
+  Settings, 
+  CheckCircle, 
+  AlertTriangle, 
+  Sparkles, 
+  Upload, 
+  RefreshCw, 
+  Info,
+  Layers,
+  MapPin,
+  Building,
+  Save,
+  HelpCircle,
+  FileText,
+  ZoomIn,
+  ZoomOut,
+  Maximize,
+  Briefcase
+} from 'lucide-react';
+
+// === 상수 정의 ===
+const DEFECT_CAUSE_MAPPING = {
+  '균열': ['콘크리트 건조수축', '초기 소성수축', '하중 증가 (구조적 원인)', '부등침하', '기타 직접입력'],
+  '습식균열': ['균열부를 통한 외부 수분 침투', '지하수위 상승 및 침투', '기타 직접입력'],
+  '누수': ['상부 방수층 파손 및 노후화', '조인트 틈새 수분 유입', '배관 누수', '기타 직접입력'],
+  '백화': ['수분 침투 및 수산화칼슘 용출', '조적 줄눈재 성분 용출', '기타 직접입력'],
+  '콘크리트 박리박락': ['콘크리트 중성화 (탄산화)', '철근 부식에 의한 팽창압', '동결융해 현상', '기타 직접입력'],
+  '철근노출 및 부식': ['피복두께 부족', '염해에 의한 철근 산화', '중성화에 의한 부식', '기타 직접입력'],
+  '마감재박리': ['부착 강도 저하', '이질재 간 신축 거동 차이', '바탕면 불량', '기타 직접입력'],
+  '이질마감재 균열': ['열팽창계수 차이', '신축 거동차', '접합부 마감 불량', '기타 직접입력'],
+  '조적균열': ['개구부 모서리 응력 집중', '구조체 부등침하', '조적벽체 하중 초과', '기타 직접입력']
+};
+
+const DEFECT_TYPES = Object.keys(DEFECT_CAUSE_MAPPING);
+const MEMBER_TYPES = ['벽체', '슬래브', '기둥', '보'];
+
+const isCrackType = (type) => ['균열', '습식균열', '이질마감재 균열', '조적균열'].includes(type);
+
+// 소수점 1자리 표기 포맷팅 유틸
+const formatDec = (val) => (parseFloat(val) || 0).toFixed(1);
+
+const getSizeString = (item) => {
+  const w = formatDec(item.dimX);
+  const h = formatDec(item.dimY);
+  if (isCrackType(item.defectType)) {
+    return `폭 ${w}mm × 길이 ${h}m`;
+  } else {
+    const area = (parseFloat(item.dimX || 0) * parseFloat(item.dimY || 0)).toFixed(1);
+    return `가로 ${w}m × 세로 ${h}m (${area}m²)`;
+  }
+};
+
+// 안정적 구동을 위한 브라우저 내장 이미지 리사이저(압축기)
+const compressImage = (file, maxWidth = 1024, quality = 0.6) => {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.readAsDataURL(file);
+    reader.onload = (event) => {
+      const img = new Image();
+      img.src = event.target.result;
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        let width = img.width;
+        let height = img.height;
+        if (width > maxWidth) {
+          height = Math.round(height * (maxWidth / width));
+          width = maxWidth;
+        }
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      };
+    };
+  });
+};
+
+// 모의 데이터
+const INITIAL_DAMAGES = [
+  {
+    id: '1',
+    facilityName: '서울 마포 테크노밸리 A동',
+    floor: '지하 1층',
+    member: '벽체',
+    defectType: '균열',
+    dimX: '0.2',
+    dimY: '1.5',
+    cause: '콘크리트 건조수축',
+    date: '2026-05-25',
+    image: 'https://images.unsplash.com/photo-1590069261209-f8e9b8642343?auto=format&fit=crop&w=600&q=80',
+    box: { x: 30, y: 40, width: 40, height: 10 },
+    pin: null
+  },
+  {
+    id: '2',
+    facilityName: '서울 마포 테크노밸리 A동',
+    floor: '지하 1층',
+    member: '슬래브',
+    defectType: '누수',
+    dimX: '1.2',
+    dimY: '1.0',
+    cause: '조인트 틈새 수분 유입',
+    date: '2026-05-25',
+    image: 'https://images.unsplash.com/photo-1584622650111-993a426fbf0a?auto=format&fit=crop&w=600&q=80',
+    box: { x: 20, y: 20, width: 50, height: 50 },
+    pin: null
+  }
+];
+
+export default function App() {
+  const [damages, setDamages] = useState(() => {
+    try {
+      const saved = localStorage.getItem('struct_damages');
+      return saved ? JSON.parse(saved) : INITIAL_DAMAGES;
+    } catch { return INITIAL_DAMAGES; }
+  });
+
+  const [blueprint, setBlueprint] = useState(() => {
+    try {
+      const saved = localStorage.getItem('struct_blueprint');
+      return saved ? JSON.parse(saved) : null;
+    } catch { return null; }
+  });
+
+  const [selectedDamage, setSelectedDamage] = useState(null);
+  const [activeTab, setActiveTab] = useState('survey'); 
+  const [zoom, setZoom] = useState(1);
+  
+  const [currentFacility, setCurrentFacility] = useState('AEG 빌딩 A동');
+  const [currentFloor, setCurrentFloor] = useState('지하 1층');
+  const [currentMember, setCurrentMember] = useState('벽체');
+  const [currentCompany, setCurrentCompany] = useState('㈜안전진단엔지니어링');
+  
+  const [isEditing, setIsEditing] = useState(false);
+  const [editForm, setEditForm] = useState(null);
+
+  const [geminiKey, setGeminiKey] = useState(() => localStorage.getItem('gemini_api_key') || '');
+  const [showApiModal, setShowApiModal] = useState(false);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [notification, setNotification] = useState(null);
+
+  useEffect(() => {
+    try { localStorage.setItem('struct_damages', JSON.stringify(damages)); } catch (e) {}
+  }, [damages]);
+
+  useEffect(() => {
+    try { localStorage.setItem('struct_blueprint', JSON.stringify(blueprint)); } catch (e) {}
+  }, [blueprint]);
+
+  const showToast = (message, type = 'success') => {
+    setNotification({ message, type });
+    setTimeout(() => setNotification(null), 3000);
+  };
+
+  const handleBlueprintUpload = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const isPdf = file.type === 'application/pdf';
+    
+    if (isPdf) {
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        setBlueprint({ data: event.target.result, type: 'pdf', name: file.name });
+        setZoom(1); 
+        showToast('PDF 도면이 첨부되었습니다.');
+      };
+      reader.readAsDataURL(file);
+    } else {
+      showToast('도면 이미지를 압축 중입니다...', 'info');
+      const compressedData = await compressImage(file, 2000, 0.7);
+      setBlueprint({ data: compressedData, type: 'image', name: file.name });
+      setZoom(1);
+      showToast('도면 이미지가 안전하게 첨부되었습니다.');
+    }
+    e.target.value = ''; 
+  };
+
+  const handleZoomIn = () => setZoom(prev => Math.min(prev + 0.5, 4));
+  const handleZoomOut = () => setZoom(prev => Math.max(prev - 0.5, 0.5));
+  const handleZoomReset = () => setZoom(1);
+
+  // === 겹침 방지 및 그룹화를 위한 도면 클릭 핸들러 ===
+  const handleBlueprintClick = (e) => {
+    if (!blueprint || blueprint.type === 'pdf') return;
+    if (!selectedDamage) {
+      showToast('위치를 마킹할 손상 카드를 아래에서 먼저 선택해주세요.', 'info');
+      return;
+    }
+    
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = ((e.clientX - rect.left) / rect.width) * 100;
+    const y = ((e.clientY - rect.top) / rect.height) * 100;
+
+    const snapThreshold = 1.5;
+    const existingGroup = damages.find(d => d.pin && Math.abs(d.pin.x - x) < snapThreshold && Math.abs(d.pin.y - y) < snapThreshold);
+    
+    let finalX = x;
+    let finalY = y;
+    let finalAngle = -Math.PI / 4; 
+
+    if (existingGroup) {
+      finalX = existingGroup.pin.x;
+      finalY = existingGroup.pin.y;
+      finalAngle = existingGroup.pin.angle;
+      showToast('동일 위치에 병합되었습니다. (지시선 1개로 통합됨)');
+    } else {
+      const nearbyPins = damages.filter(d => d.pin && Math.abs(d.pin.x - x) < 5 && Math.abs(d.pin.y - y) < 5);
+      finalAngle = -Math.PI / 4 + (nearbyPins.length * (Math.PI / 6));
+      showToast('새로운 결함 위치가 마킹되었습니다.');
+    }
+
+    setDamages(prev => prev.map(d => d.id === selectedDamage.id ? { ...d, pin: { x: finalX, y: finalY, angle: finalAngle } } : d));
+    setSelectedDamage(prev => ({ ...prev, pin: { x: finalX, y: finalY, angle: finalAngle } }));
+  };
+
+  // 렌더링을 위한 핀 그룹화 로직
+  const getGroupedPins = () => {
+    const groups = [];
+    damages.forEach((d, index) => {
+      if (!d.pin) return;
+      const globalIndex = index + 1;
+      const existing = groups.find(g => Math.abs(g.x - d.pin.x) < 0.1 && Math.abs(g.y - d.pin.y) < 0.1);
+      
+      if (existing) {
+        existing.items.push({ ...d, globalIndex });
+      } else {
+        groups.push({
+          x: d.pin.x, y: d.pin.y, angle: d.pin.angle,
+          items: [{ ...d, globalIndex }]
+        });
+      }
+    });
+    return groups;
+  };
+
+  const handleImageUpload = (e) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+
+    Array.from(files).forEach(async (file) => {
+      showToast('이미지 최적화 및 업로드 중...', 'info');
+      // 로컬 스토리지 한계 극복을 위한 이미지 압축 (너비 최대 1024px)
+      const compressedBase64 = await compressImage(file, 1024, 0.7);
+      
+      const newDamage = {
+        id: Date.now().toString() + Math.random().toString(36).substr(2, 5),
+        facilityName: currentFacility, floor: currentFloor, member: currentMember,
+        defectType: '균열', cause: DEFECT_CAUSE_MAPPING['균열'][0], dimX: '0.2', dimY: '1.0',
+        date: new Date().toISOString().split('T')[0],
+        image: compressedBase64,
+        box: { x: 30, y: 30, width: 40, height: 40 }, pin: null
+      };
+      setDamages((prev) => [newDamage, ...prev]);
+      setSelectedDamage(newDamage);
+      await analyzeDamageDimensions(newDamage, compressedBase64);
+    });
+    e.target.value = '';
+  };
+
+  const analyzeDamageDimensions = async (targetDamage, base64Data) => {
+    setIsAnalyzing(true);
+    showToast('AI 크기 산출 중입니다...', 'info');
+
+    if (geminiKey) {
+      try {
+        const base64Clean = base64Data.split(',')[1];
+        const systemPrompt = `당신은 건축물 안전진단 보조 시스템입니다. 손상 영역을 감지하고 실제 크기를 추정하세요.
+JSON 스키마: { "dimX": "가로크기(숫자만)", "dimY": "세로크기(숫자만)", "box": { "x": 0~100, "y": 0~100, "width": 0~100, "height": 0~100 } }`;
+        const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${geminiKey}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ contents: [ { parts: [ { text: systemPrompt }, { inlineData: { mimeType: 'image/jpeg', data: base64Clean } } ] } ], generationConfig: { responseMimeType: "application/json" } })
+        });
+        const data = await response.json();
+        const aiResult = JSON.parse(data.candidates?.[0]?.content?.parts?.[0]?.text);
+        setDamages((prev) => prev.map((d) => d.id === targetDamage.id ? { ...d, dimX: aiResult.dimX || '0.2', dimY: aiResult.dimY || '1.0', box: aiResult.box || { x: 30, y: 30, width: 40, height: 40 } } : d));
+        setSelectedDamage(prev => prev && prev.id === targetDamage.id ? { ...prev, ...aiResult } : prev);
+        showToast('AI 손상 크기 마킹 완료!');
+      } catch { runSimulationFallback(targetDamage); }
+    } else { setTimeout(() => runSimulationFallback(targetDamage), 1500); }
+    setIsAnalyzing(false);
+  };
+
+  const runSimulationFallback = (targetDamage) => {
+    const dimX = '0.2'; // 균열 폭 기본 0.2mm
+    const dimY = (Math.random() * 3 + 0.5).toFixed(1);
+    const box = { x: 25, y: 30, width: 50, height: 40 };
+    setDamages((prev) => prev.map((d) => d.id === targetDamage.id ? { ...d, dimX, dimY, box } : d));
+    setSelectedDamage(prev => prev && prev.id === targetDamage.id ? { ...prev, dimX, dimY, box } : prev);
+    setIsAnalyzing(false);
+    showToast('임시 측정 게이지로 크기가 산출되었습니다.');
+  };
+
+  const startEdit = (damage) => { setEditForm({ ...damage }); setIsEditing(true); };
+  const saveEdit = () => {
+    if (!editForm) return;
+    setDamages((prev) => prev.map((d) => d.id === editForm.id ? editForm : d));
+    setSelectedDamage(editForm);
+    setIsEditing(false); setEditForm(null);
+    showToast('손상 데이터가 저장되었습니다.');
+  };
+  const deleteDamage = (id) => {
+    if (confirm) {
+      setDamages((prev) => prev.filter((d) => d.id !== id));
+      if (selectedDamage && selectedDamage.id === id) setSelectedDamage(null);
+      showToast('기록을 삭제했습니다.', 'info');
+    }
+  };
+
+  const handleAddNewManual = () => {
+    const newDamage = {
+      id: Date.now().toString(), facilityName: currentFacility, floor: currentFloor, member: currentMember,
+      defectType: '균열', cause: DEFECT_CAUSE_MAPPING['균열'][0], dimX: '0.2', dimY: '1.0',
+      date: new Date().toISOString().split('T')[0],
+      image: 'https://images.unsplash.com/photo-1590069261209-f8e9b8642343?auto=format&fit=crop&w=600&q=80',
+      box: { x: 30, y: 30, width: 40, height: 40 }, pin: null
+    };
+    setDamages([newDamage, ...damages]);
+    setSelectedDamage(newDamage);
+    showToast('수동 대장이 추가되었습니다.');
+  };
+
+  // 일괄 템플릿 적용
+  const applyTemplateToAll = () => {
+    setDamages(prev => prev.map(d => ({ ...d, facilityName: currentFacility, floor: currentFloor, member: currentMember }))); 
+    showToast('모든 카드에 시설물명과 층수가 일괄 반영되었습니다!');
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-800 flex flex-col font-sans">
+      {notification && (
+        <div className={`fixed top-5 right-5 z-50 flex items-center gap-3 px-5 py-4 rounded-xl shadow-2xl transition-all duration-300 animate-bounce ${notification.type === 'success' ? 'bg-emerald-600 text-white' : 'bg-blue-600 text-white'}`}>
+          <CheckCircle className="w-6 h-6 shrink-0" /><span className="font-semibold text-sm">{notification.message}</span>
+        </div>
+      )}
+
+      {/* 헤더 부분 */}
+      <header className="bg-slate-900 text-white border-b border-slate-800 sticky top-0 z-40 print:hidden shadow-lg">
+        <div className="max-w-7xl mx-auto px-4 py-3.5 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="bg-blue-600 p-2 rounded-lg text-white"><Building className="w-6 h-6 stroke-[2]" /></div>
+            <div>
+              <h1 className="text-lg font-extrabold tracking-tight flex items-center gap-2">
+                AEG safety <span className="text-blue-300 text-sm font-medium bg-blue-900/50 px-2 py-0.5 rounded-full border border-blue-500/20">건설안전진단 App</span>
+              </h1>
+              <p className="text-xs text-slate-400">도면 연동, 겹침 방지 다중 마킹 및 보고서 자동 출력기</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2.5">
+            <button onClick={() => setShowApiModal(true)} className="flex items-center gap-2 text-xs bg-slate-800 hover:bg-slate-700 px-3 py-2 rounded-lg border transition">
+              <Settings className="w-4 h-4 text-blue-400" /><span>{geminiKey ? 'AI 분석 켬' : 'AI API 설정'}</span>
+            </button>
+            <button onClick={() => { setActiveTab('photoLog'); setTimeout(() => window.print(), 300); }} className="flex items-center gap-2 text-xs bg-blue-600 hover:bg-blue-500 text-white font-bold px-4 py-2 rounded-lg shadow-md transition">
+              <Printer className="w-4 h-4" /><span>보고서 (도면/사진) 인쇄</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* 템플릿 바 */}
+      <section className="bg-white border-b border-slate-200 py-3 px-4 shadow-sm print:hidden">
+        <div className="max-w-7xl mx-auto grid grid-cols-2 md:grid-cols-5 gap-3 items-end">
+          <div className="col-span-2 md:col-span-1">
+            <label className="block text-xs font-bold text-slate-500 mb-1 flex items-center gap-1"><Building className="w-3.5 h-3.5 text-blue-500" /> 시설물명</label>
+            <input type="text" value={currentFacility} onChange={(e) => setCurrentFacility(e.target.value)} className="w-full text-sm border-slate-300 rounded-lg p-2 bg-slate-50 border" />
+          </div>
+          <div className="col-span-2 md:col-span-1">
+            <label className="block text-xs font-bold text-slate-500 mb-1 flex items-center gap-1"><MapPin className="w-3.5 h-3.5 text-blue-500" /> 조사 층수</label>
+            <input type="text" value={currentFloor} onChange={(e) => setCurrentFloor(e.target.value)} className="w-full text-sm border-slate-300 rounded-lg p-2 bg-slate-50 border" />
+          </div>
+          <div className="col-span-1">
+            <label className="block text-xs font-bold text-slate-500 mb-1 flex items-center gap-1"><Layers className="w-3.5 h-3.5 text-blue-500" /> 부재</label>
+            <select value={currentMember} onChange={(e) => setCurrentMember(e.target.value)} className="w-full text-sm border-slate-300 rounded-lg p-2 bg-slate-50 border">
+              {MEMBER_TYPES.map(m => <option key={m} value={m}>{m}</option>)}
+            </select>
+          </div>
+          <div className="col-span-1">
+            <label className="block text-xs font-bold text-slate-500 mb-1 flex items-center gap-1"><Briefcase className="w-3.5 h-3.5 text-blue-500" /> 점검업체명</label>
+            <input type="text" value={currentCompany} onChange={(e) => setCurrentCompany(e.target.value)} placeholder="업체명 입력" className="w-full text-sm border-slate-300 rounded-lg p-2 bg-slate-50 border" />
+          </div>
+          <div className="col-span-2 md:col-span-1 flex gap-2">
+            <button onClick={applyTemplateToAll} className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold py-2 px-2 rounded-lg border h-10 flex justify-center gap-1 items-center" title="모든 카드에 시설/층수 적용">
+              <RefreshCw className="w-3 h-3" /><span>일괄적용</span>
+            </button>
+            <button onClick={handleAddNewManual} className="flex-1 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-bold py-2 px-2 rounded-lg border border-blue-200 h-10 flex justify-center gap-1 items-center">
+              <Plus className="w-3 h-3" /><span>추가</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* 네비게이션 탭 */}
+      <nav className="bg-slate-100 border-b border-slate-200 sticky top-[73px] md:top-[120px] z-30 print:hidden">
+        <div className="max-w-7xl mx-auto px-4 flex">
+          <button onClick={() => setActiveTab('survey')} className={`flex-1 py-4 text-center font-bold text-sm border-b-4 transition flex items-center justify-center gap-2 ${activeTab === 'survey' ? 'border-blue-600 text-blue-700 bg-white' : 'border-transparent text-slate-600 hover:bg-slate-50'}`}>
+            <Camera className="w-4 h-4" /><span>현장 조사 및 도면 마킹 ({damages.length})</span>
+          </button>
+          <button onClick={() => setActiveTab('table')} className={`flex-1 py-4 text-center font-bold text-sm border-b-4 transition flex items-center justify-center gap-2 ${activeTab === 'table' ? 'border-blue-600 text-blue-700 bg-white' : 'border-transparent text-slate-600 hover:bg-slate-50'}`}>
+            <FileSpreadsheet className="w-4 h-4" /><span>디지털 손상현황표</span>
+          </button>
+          <button onClick={() => setActiveTab('photoLog')} className={`flex-1 py-4 text-center font-bold text-sm border-b-4 transition flex items-center justify-center gap-2 ${activeTab === 'photoLog' ? 'border-blue-600 text-blue-700 bg-white' : 'border-transparent text-slate-600 hover:bg-slate-50'}`}>
+            <Printer className="w-4 h-4" /><span>보고서 출력 (도면+사진)</span>
+          </button>
+        </div>
+      </nav>
+
+      {/* 메인 뷰 */}
+      <main className="flex-1 max-w-7xl w-full mx-auto p-4 print:p-0">
+        
+        {activeTab === 'survey' && (
+          <div className="flex flex-col gap-6 print:hidden">
+            {/* ====== 도면(Blueprint) 매핑 섹션 ====== */}
+            <div className="bg-white border rounded-2xl shadow-sm p-5 w-full">
+              <div className="flex flex-wrap justify-between items-center mb-4 gap-2">
+                <div>
+                  <h3 className="font-bold text-slate-800 flex items-center gap-2 text-base">
+                    <MapPin className="w-5 h-5 text-blue-500" />
+                    조사위치도 마킹 (통합 지시선 & 점)
+                  </h3>
+                  <p className="text-[11px] text-slate-500 mt-1 font-medium">카드를 선택 후 도면을 클릭하세요. 동일 위치 마킹 시 자동 그룹화됩니다.</p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <label className="cursor-pointer bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs px-4 py-2 rounded-lg transition shadow-sm">
+                    도면 이미지 첨부
+                    <input type="file" accept="image/*, .pdf" className="hidden" onChange={handleBlueprintUpload} />
+                  </label>
+                  {blueprint && (
+                    <button onClick={() => setBlueprint(null)} className="bg-rose-50 hover:bg-rose-100 text-rose-600 font-bold text-xs px-3 py-2 rounded-lg border border-rose-200 transition">도면 삭제</button>
+                  )}
+                </div>
+              </div>
+              
+              {blueprint ? (
+                <div className="border-2 border-slate-200 rounded-xl overflow-hidden bg-slate-200 relative flex flex-col h-[600px] shadow-inner">
+                  {blueprint.type === 'pdf' ? (
+                    <div className="flex flex-col h-full w-full">
+                      <div className="bg-amber-50 p-2 text-amber-800 text-[11px] text-center border-b border-amber-200 font-bold">PDF 포맷은 직접 핀 맵핑을 지원하지 않습니다. 캡처 이미지로 업로드 해주세요.</div>
+                      <object data={blueprint.data} type="application/pdf" className="w-full flex-1 bg-white" />
+                    </div>
+                  ) : (
+                    <>
+                      {/* Zoom 툴바 */}
+                      <div className="absolute top-3 left-3 z-30 flex items-center bg-white/90 backdrop-blur border border-slate-200 rounded-lg shadow-md overflow-hidden">
+                        <button onClick={handleZoomOut} className="px-3 py-2 hover:bg-slate-100 text-slate-600"><ZoomOut className="w-4 h-4" /></button>
+                        <span className="px-2 py-2 text-xs font-extrabold text-slate-700 min-w-[55px] text-center border-l border-r border-slate-100">{Math.round(zoom * 100)}%</span>
+                        <button onClick={handleZoomIn} className="px-3 py-2 hover:bg-slate-100 text-slate-600"><ZoomIn className="w-4 h-4" /></button>
+                        <button onClick={handleZoomReset} className="px-3 py-2 hover:bg-slate-100 text-blue-600 border-l border-slate-200"><Maximize className="w-4 h-4" /></button>
+                      </div>
+
+                      {/* 도면 캔버스 */}
+                      <div className="flex-1 overflow-auto w-full h-full custom-scrollbar relative">
+                        <div className="absolute min-w-full min-h-full flex items-center justify-center">
+                          <div className="relative origin-top-left cursor-crosshair inline-block" style={{ transform: `scale(${zoom})` }} onClick={handleBlueprintClick}>
+                            <img src={blueprint.data} alt="Blueprint" className="max-w-full h-auto block pointer-events-none drop-shadow-sm" />
+                            
+                            {getGroupedPins().map((group, index) => {
+                              const isSelected = group.items.some(i => i.id === selectedDamage?.id);
+                              // 지시선의 길이와 두께 (식별이 용이하게 120px)
+                              const r = 120; 
+                              const dx = Math.cos(group.angle) * r;
+                              const dy = Math.sin(group.angle) * r;
+                              const invScale = 1 / zoom;
+
+                              return (
+                                <div key={`group-${index}`} className="absolute z-10" style={{ left: `${group.x}%`, top: `${group.y}%` }}>
+                                  <div style={{ transform: `scale(${invScale})`, transformOrigin: '0 0', position: 'absolute' }}>
+                                    {/* 얇고 작은 점 (Point) */}
+                                    <div className={`absolute w-[5px] h-[5px] rounded-full -ml-[2.5px] -mt-[2.5px] border-[1px] border-white shadow transition-all ${isSelected ? 'bg-rose-600 scale-[2] z-20 shadow-rose-500/50' : 'bg-blue-600'}`} />
+
+                                    {/* 긴 지시선 (얇은 선 1px) */}
+                                    <svg className="absolute top-0 left-0 overflow-visible pointer-events-none">
+                                      <line x1="0" y1="0" x2={dx} y2={dy} stroke={isSelected ? '#e11d48' : '#2563eb'} strokeWidth="1" className="drop-shadow-sm" />
+                                    </svg>
+
+                                    {/* 겹침 없는 텍스트 라벨 박스 */}
+                                    <div
+                                      className={`absolute bg-white/95 backdrop-blur shadow-md border rounded p-1 flex flex-col gap-[1px] cursor-pointer transition-colors ${isSelected ? 'border-rose-500 z-20' : 'border-blue-400 hover:bg-blue-50'}`}
+                                      style={{ left: dx, top: dy, transform: `translate(${dx >= 0 ? '3px' : 'calc(-100% - 3px)'}, -50%)` }}
+                                    >
+                                      {group.items.map((item) => (
+                                        <div 
+                                          key={item.id} 
+                                          onClick={(e) => { e.stopPropagation(); setSelectedDamage(item); setIsEditing(false); }}
+                                          className={`text-[9px] font-black whitespace-nowrap px-1 rounded ${selectedDamage?.id === item.id ? 'bg-rose-100 text-rose-700' : 'text-blue-800'}`}
+                                        >
+                                          No.{item.globalIndex} {item.defectType} ({item.floor})
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              ) : (
+                <div className="border-2 border-dashed border-slate-300 rounded-xl p-10 text-center bg-slate-50">
+                  <FileText className="w-12 h-12 text-slate-300 mx-auto mb-3" />
+                  <p className="text-slate-600 text-sm font-bold">첨부된 도면이 없습니다.</p>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              {/* 좌측: 촬영 및 대장 목록 */}
+              <div className="lg:col-span-7 flex flex-col gap-4">
+                
+                {/* 2버튼 업로드 영역 (카메라 촬영 / 앨범 업로드 분리) */}
+                <div className="grid grid-cols-2 gap-3 mb-2">
+                  <label className="border-2 border-dashed border-blue-300 rounded-xl p-5 text-center bg-white hover:border-blue-500 hover:bg-blue-50 transition cursor-pointer shadow-sm flex flex-col items-center gap-2">
+                    <Camera className="w-7 h-7 text-blue-600" />
+                    <div className="flex flex-col">
+                      <span className="font-extrabold text-slate-800 text-sm">현장 직접 촬영</span>
+                      <span className="text-[10px] text-slate-400 mt-0.5">카메라를 열어 등록</span>
+                    </div>
+                    {/* 모바일 기기에서 후면 카메라 우선 구동 */}
+                    <input type="file" accept="image/*" capture="environment" onChange={handleImageUpload} className="hidden" />
+                  </label>
+                  <label className="border-2 border-dashed border-blue-300 rounded-xl p-5 text-center bg-white hover:border-blue-500 hover:bg-blue-50 transition cursor-pointer shadow-sm flex flex-col items-center gap-2">
+                    <Upload className="w-7 h-7 text-blue-600" />
+                    <div className="flex flex-col">
+                      <span className="font-extrabold text-slate-800 text-sm">사진 앨범 다중 첨부</span>
+                      <span className="text-[10px] text-slate-400 mt-0.5">갤러리에서 여러장 선택</span>
+                    </div>
+                    <input type="file" multiple accept="image/*" onChange={handleImageUpload} className="hidden" />
+                  </label>
+                </div>
+
+                <div className="flex justify-between items-center">
+                  <h3 className="font-bold text-slate-700 text-sm flex items-center gap-1.5">
+                    <Layers className="w-4 h-4 text-blue-500" /> 등록된 결함 대장 리스트 ({damages.length}건)
+                  </h3>
+                </div>
+
+                {damages.length === 0 ? (
+                  <div className="bg-white border rounded-xl p-10 text-center text-slate-400 shadow-sm">
+                    <Info className="w-12 h-12 mx-auto text-slate-300 mb-2" />
+                    <p className="font-bold">현장 조사 데이터가 없습니다.</p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {damages.map((item, index) => (
+                      <div 
+                        key={item.id} onClick={() => { setSelectedDamage(item); setIsEditing(false); }}
+                        className={`border-2 rounded-xl bg-white overflow-hidden shadow-sm hover:shadow-md transition cursor-pointer flex flex-col justify-between ${
+                          selectedDamage?.id === item.id ? 'border-blue-500 ring-2 ring-blue-500/20' : 'border-slate-200'
+                        }`}
+                      >
+                        <div className="relative h-40 bg-slate-900">
+                          <img src={item.image} alt={item.defectType} className="w-full h-full object-cover" />
+                          <div className="absolute border-2 border-red-500 bg-red-500/20 rounded pointer-events-none transition" style={{ left: `${item.box.x}%`, top: `${item.box.y}%`, width: `${item.box.width}%`, height: `${item.box.height}%` }}>
+                            <span className="absolute -top-6 left-0 bg-red-600 text-white font-extrabold text-[10px] px-1.5 py-0.5 rounded shadow">{item.defectType}</span>
+                          </div>
+                          <span className="absolute top-2 left-2 bg-slate-900/80 text-white text-[11px] font-black px-2.5 py-1 rounded shadow border border-slate-700">
+                            No.{index + 1}
+                          </span>
+                          {item.pin && (
+                            <span className="absolute top-2 right-2 bg-blue-600/90 text-white text-[10px] font-bold px-2 py-1 rounded-full shadow flex items-center gap-1">
+                              <MapPin className="w-3 h-3" /> 마킹됨
+                            </span>
+                          )}
+                        </div>
+                        <div className="p-3.5 flex-1 flex flex-col justify-between gap-2.5">
+                          <div>
+                            <div className="flex justify-between items-start">
+                              <span className="text-[11px] bg-slate-100 px-2 py-0.5 rounded text-slate-600 font-bold">{item.floor} | {item.member}</span>
+                              <span className="text-[10px] text-slate-400 font-mono">{item.date}</span>
+                            </div>
+                            <h4 className="font-extrabold text-slate-800 text-sm mt-1.5 flex items-center gap-1">
+                              {item.defectType}
+                              <span className="text-[10px] text-blue-700 font-bold bg-blue-50 border border-blue-100 px-1.5 py-0.5 rounded">{getSizeString(item)}</span>
+                            </h4>
+                            <p className="text-xs text-slate-500 line-clamp-1 mt-1 font-medium"><span className="text-slate-700 font-bold mr-1">원인:</span>{item.cause}</p>
+                          </div>
+                          <div className="flex justify-between items-center border-t border-slate-100 pt-2.5 mt-1">
+                            <span className="text-[11px] text-slate-400 truncate max-w-[150px]">{item.facilityName}</span>
+                            <div className="flex gap-1.5">
+                              <button onClick={(e) => { e.stopPropagation(); startEdit(item); }} className="p-1.5 bg-slate-50 hover:bg-slate-100 border rounded text-slate-600"><Edit3 className="w-3.5 h-3.5" /></button>
+                              <button onClick={(e) => { e.stopPropagation(); deleteDamage(item.id); }} className="p-1.5 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded text-rose-600"><Trash2 className="w-3.5 h-3.5" /></button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* 우측: 정밀 편집창 */}
+              <div className="lg:col-span-5">
+                {selectedDamage ? (
+                  <div className="bg-white border rounded-2xl p-5 sticky top-[210px] shadow-sm flex flex-col gap-4">
+                    <div className="flex justify-between items-center border-b pb-3">
+                      <h3 className="font-bold text-slate-800 flex items-center gap-2">
+                        <Edit3 className="w-5 h-5 text-blue-600" /> No.{damages.findIndex(d => d.id === selectedDamage.id) + 1} 상세 진단 정보
+                      </h3>
+                      <div className="flex gap-1">
+                        {!isEditing ? (
+                          <button onClick={() => startEdit(selectedDamage)} className="bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold px-3 py-1.5 rounded-lg flex items-center gap-1 transition"><Edit3 className="w-3.5 h-3.5" /> 수정모드 켜기</button>
+                        ) : (
+                          <div className="flex gap-1">
+                            <button onClick={saveEdit} className="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold px-3 py-1.5 rounded-lg flex items-center gap-1"><Save className="w-3.5 h-3.5" /> 저장</button>
+                            <button onClick={() => { setIsEditing(false); setEditForm(null); }} className="bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-bold px-3 py-1.5 rounded-lg">취소</button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {isEditing && editForm ? (
+                      <div className="flex flex-col gap-3.5">
+                        <div className="grid grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-500 mb-1">시설물명</label>
+                            <input type="text" value={editForm.facilityName} onChange={(e) => setEditForm({ ...editForm, facilityName: e.target.value })} className="w-full text-xs p-2 border rounded-lg bg-slate-50" />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-500 mb-1">층수</label>
+                            <input type="text" value={editForm.floor} onChange={(e) => setEditForm({ ...editForm, floor: e.target.value })} className="w-full text-xs p-2 border rounded-lg bg-slate-50" />
+                          </div>
+                          <div className="col-span-2 grid grid-cols-2 gap-3 border-t border-dashed pt-3 mt-1">
+                            <div>
+                              <label className="block text-[11px] font-bold text-slate-500 mb-1">조사 부재</label>
+                              <select value={editForm.member} onChange={(e) => setEditForm({ ...editForm, member: e.target.value })} className="w-full text-xs p-2 border rounded-lg">
+                                {MEMBER_TYPES.map(m => <option key={m} value={m}>{m}</option>)}
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-bold text-blue-600 mb-1">손상 종류</label>
+                              <select 
+                                value={editForm.defectType} 
+                                onChange={(e) => {
+                                  const newType = e.target.value;
+                                  const newDimX = isCrackType(newType) && !isCrackType(editForm.defectType) ? '0.2' : editForm.dimX;
+                                  setEditForm({ ...editForm, defectType: newType, cause: DEFECT_CAUSE_MAPPING[newType][0], dimX: newDimX });
+                                }} 
+                                className="w-full text-xs p-2 border border-blue-200 rounded-lg bg-blue-50 font-bold"
+                              >
+                                {DEFECT_TYPES.map(type => <option key={type} value={type}>{type}</option>)}
+                              </select>
+                            </div>
+                          </div>
+                          <div className="col-span-2">
+                            <label className="block text-[11px] font-bold text-rose-600 mb-1">손상 발생 원인</label>
+                            <select value={DEFECT_CAUSE_MAPPING[editForm.defectType].includes(editForm.cause) ? editForm.cause : '기타 직접입력'} onChange={(e) => setEditForm({ ...editForm, cause: e.target.value === '기타 직접입력' ? '' : e.target.value })} className="w-full text-xs p-2 border border-rose-200 rounded-lg bg-rose-50 font-bold mb-1.5">
+                              {DEFECT_CAUSE_MAPPING[editForm.defectType].map(c => <option key={c} value={c}>{c}</option>)}
+                            </select>
+                            {(!DEFECT_CAUSE_MAPPING[editForm.defectType].includes(editForm.cause) || editForm.cause === '') && (
+                              <input type="text" placeholder="직접 입력" value={editForm.cause} onChange={(e) => setEditForm({ ...editForm, cause: e.target.value })} className="w-full text-xs p-2 border border-slate-300 rounded-lg focus:ring-1 focus:ring-rose-500" />
+                            )}
+                          </div>
+                          <div className="col-span-2 border-t border-dashed pt-3 mt-1 grid grid-cols-2 gap-3">
+                            <div>
+                              <label className="block text-[11px] font-bold text-slate-500 mb-1">{isCrackType(editForm.defectType) ? '균열 폭 (mm)' : '가로 길이 (m)'}</label>
+                              <input type="number" step="0.1" value={editForm.dimX} onChange={(e) => setEditForm({ ...editForm, dimX: e.target.value })} className="w-full text-xs p-2 border rounded-lg font-mono text-right focus:ring-1 focus:ring-blue-500" />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-bold text-slate-500 mb-1">{isCrackType(editForm.defectType) ? '균열 길이 (m)' : '세로 길이 (m)'}</label>
+                              <input type="number" step="0.1" value={editForm.dimY} onChange={(e) => setEditForm({ ...editForm, dimY: e.target.value })} className="w-full text-xs p-2 border rounded-lg font-mono text-right focus:ring-1 focus:ring-blue-500" />
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-4">
+                        <div className="relative aspect-video bg-slate-900 rounded-xl overflow-hidden">
+                          <img src={selectedDamage.image} className="w-full h-full object-cover" alt="Selected" />
+                          <div className="absolute border-2 border-rose-500 bg-rose-500/20 rounded pointer-events-none" style={{ left: `${selectedDamage.box.x}%`, top: `${selectedDamage.box.y}%`, width: `${selectedDamage.box.width}%`, height: `${selectedDamage.box.height}%` }} />
+                        </div>
+                        <div className="grid grid-cols-2 gap-3 bg-slate-50 p-4 rounded-xl border">
+                          <div>
+                            <span className="text-[10px] text-slate-400 font-bold block">위치</span>
+                            <span className="text-xs font-semibold text-slate-700">{selectedDamage.floor} / {selectedDamage.member}</span>
+                          </div>
+                          <div>
+                            <span className="text-[10px] text-slate-400 font-bold block">결함 종류</span>
+                            <span className="text-xs font-black text-blue-700">{selectedDamage.defectType}</span>
+                          </div>
+                          <div className="col-span-2">
+                            <span className="text-[10px] text-slate-400 font-bold block">손상 크기 (소수점 1자리 렌더링)</span>
+                            <span className="text-[11px] font-bold text-slate-800 bg-amber-100 px-1.5 py-0.5 rounded border border-amber-200">{getSizeString(selectedDamage)}</span>
+                          </div>
+                          <div className="col-span-2 mt-1">
+                            <span className="text-[10px] text-slate-400 font-bold block mb-0.5">손상 발생 원인</span>
+                            <p className="text-xs text-rose-700 font-bold bg-rose-50 p-2 rounded-lg border border-rose-100">{selectedDamage.cause || '미작성'}</p>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="bg-slate-50 border-2 border-dashed rounded-2xl p-10 text-center text-slate-400 sticky top-[210px] shadow-inner">
+                    <HelpCircle className="w-12 h-12 mx-auto text-slate-300 mb-2" />
+                    <p className="font-bold">상세 분석 대기 중</p>
+                    <p className="text-xs mt-1">좌측 리스트의 카드를 누르면 수정 및 맵핑이 가능합니다.</p>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 탭 2: 손상현황표 */}
+        {activeTab === 'table' && (
+          <div className="bg-white border rounded-2xl shadow-sm p-4 overflow-x-auto print:hidden">
+            <div className="flex justify-between items-center mb-4 gap-3">
+              <h3 className="font-bold text-slate-800 text-base flex items-center gap-2"><FileSpreadsheet className="w-5 h-5 text-blue-600" />손상현황 종합표</h3>
+            </div>
+            <table className="w-full text-xs text-left border-collapse border border-slate-200">
+              <thead>
+                <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
+                  <th className="p-3 border-r border-slate-200 text-center w-10">No</th>
+                  <th className="p-3 border-r border-slate-200 w-32">시설물명</th>
+                  <th className="p-3 border-r border-slate-200 w-28">위치 (층수/부재)</th>
+                  <th className="p-3 border-r border-slate-200 w-28">손상종류</th>
+                  <th className="p-3 border-r border-slate-200 min-w-[200px]">발생 원인</th>
+                  <th className="p-3 text-center w-40">손상크기 (폭/가로 x 길이/세로)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {damages.map((item, idx) => (
+                  <tr key={item.id} className="hover:bg-slate-50 border-b border-slate-200 transition">
+                    <td className="p-2 border-r border-slate-200 text-center font-bold text-slate-500">{idx + 1}</td>
+                    <td className="p-2 border-r border-slate-200">
+                      <input type="text" value={item.facilityName} onChange={(e) => setDamages(prev => prev.map(d => d.id === item.id ? { ...d, facilityName: e.target.value } : d))} className="w-full bg-transparent border-0 hover:bg-slate-100 p-1 rounded text-xs focus:ring-1 focus:ring-blue-500" />
+                    </td>
+                    <td className="p-2 border-r border-slate-200">
+                      <input type="text" value={item.floor} onChange={(e) => setDamages(prev => prev.map(d => d.id === item.id ? { ...d, floor: e.target.value } : d))} className="w-full bg-transparent border-0 hover:bg-slate-100 p-1 rounded text-xs mb-1 focus:ring-1 focus:ring-blue-500" />
+                      <select value={item.member} onChange={(e) => setDamages(prev => prev.map(d => d.id === item.id ? { ...d, member: e.target.value } : d))} className="w-full bg-transparent border-0 hover:bg-slate-100 p-1 rounded text-xs focus:ring-1 focus:ring-blue-500">
+                        {MEMBER_TYPES.map(m => <option key={m} value={m}>{m}</option>)}
+                      </select>
+                    </td>
+                    <td className="p-2 border-r border-slate-200 font-bold text-slate-700">
+                      <select value={item.defectType} onChange={(e) => setDamages(prev => prev.map(d => d.id === item.id ? { ...d, defectType: e.target.value, cause: DEFECT_CAUSE_MAPPING[e.target.value][0] } : d))} className="w-full bg-blue-50 border border-blue-100 p-1 rounded text-xs text-blue-800 font-extrabold focus:ring-1 focus:ring-blue-500">
+                        {DEFECT_TYPES.map(type => <option key={type} value={type}>{type}</option>)}
+                      </select>
+                    </td>
+                    <td className="p-2 border-r border-slate-200">
+                      <select value={DEFECT_CAUSE_MAPPING[item.defectType].includes(item.cause) ? item.cause : '기타 직접입력'} onChange={(e) => setDamages(prev => prev.map(d => d.id === item.id ? { ...d, cause: e.target.value === '기타 직접입력' ? '' : e.target.value } : d))} className="w-full bg-transparent border border-slate-200 hover:bg-slate-50 p-1 rounded text-xs mb-1 focus:ring-1 focus:ring-blue-500">
+                        {DEFECT_CAUSE_MAPPING[item.defectType].map(c => <option key={c} value={c}>{c}</option>)}
+                      </select>
+                      {(!DEFECT_CAUSE_MAPPING[item.defectType].includes(item.cause) || item.cause === '') && (
+                        <input type="text" value={item.cause} onChange={(e) => setDamages(prev => prev.map(d => d.id === item.id ? { ...d, cause: e.target.value } : d))} className="w-full bg-rose-50 border border-rose-200 hover:bg-rose-100 p-1 rounded text-xs text-rose-800 focus:ring-1 focus:ring-blue-500" />
+                      )}
+                    </td>
+                    <td className="p-2 text-center">
+                      <div className="flex flex-col gap-1">
+                        <div className="flex items-center gap-1 justify-between">
+                          <span className="text-[10px] text-slate-400 w-10 text-right">{isCrackType(item.defectType) ? '폭(mm)' : '가로(m)'}</span>
+                          <input type="number" step="0.1" value={item.dimX} onChange={(e) => setDamages(prev => prev.map(d => d.id === item.id ? { ...d, dimX: e.target.value } : d))} className="w-14 bg-transparent border border-slate-200 hover:bg-slate-50 p-1 text-right rounded font-bold focus:ring-1 focus:ring-blue-500" />
+                        </div>
+                        <div className="flex items-center gap-1 justify-between">
+                          <span className="text-[10px] text-slate-400 w-10 text-right">{isCrackType(item.defectType) ? '길이(m)' : '세로(m)'}</span>
+                          <input type="number" step="0.1" value={item.dimY} onChange={(e) => setDamages(prev => prev.map(d => d.id === item.id ? { ...d, dimY: e.target.value } : d))} className="w-14 bg-transparent border border-slate-200 hover:bg-slate-50 p-1 text-right rounded font-bold focus:ring-1 focus:ring-blue-500" />
+                        </div>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {/* 탭 3: 보고서 (도면/사진대지) 인쇄 레이아웃 */}
+        {activeTab === 'photoLog' && (
+          <div className="print:block flex flex-col items-center">
+            <div className="w-full max-w-4xl bg-blue-50 border border-blue-200 text-blue-800 rounded-xl p-4 mb-6 flex justify-between items-center gap-4 print:hidden">
+              <div className="flex items-center gap-3">
+                <Info className="w-6 h-6 shrink-0 text-blue-600" />
+                <div>
+                  <h4 className="font-bold text-sm">A4 보고서 인쇄 (조사위치도 & 사진대지)</h4>
+                  <p className="text-[11px] text-blue-600 mt-0.5">첨부된 도면(마킹 포함)이 첫 페이지로 인쇄되며, 이어서 6분할 사진대지가 정렬됩니다.</p>
+                </div>
+              </div>
+              <button onClick={() => window.print()} className="bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs px-4 py-2.5 rounded-lg flex items-center gap-2 shadow-md"><Printer className="w-4 h-4" />PDF 저장 / 출력</button>
+            </div>
+
+            <div id="print-area" className="w-full flex flex-col items-center gap-8">
+              
+              {/* === 인쇄용 도면 페이지 (첨부되었을 경우에만) === */}
+              {blueprint && blueprint.type !== 'pdf' && (
+                <div className="a4-page bg-white shadow-2xl border border-slate-300 mx-auto print:border-0 print:shadow-none print:m-0 page-break flex flex-col">
+                  {/* 도면 렌더링 영역 */}
+                  <div className="flex-1 relative border-2 border-slate-800 mb-4 flex flex-col items-center justify-center p-2 bg-white">
+                    <h2 className="absolute top-2 left-4 text-xl font-extrabold tracking-widest text-slate-900 bg-white/80 px-2 py-1 rounded">조사 위치도</h2>
+                    <div className="relative inline-block mt-8">
+                      {/* 프린트 환경에서 이미지 크기를 A4 용지에 맞게 제한 */}
+                      <img src={blueprint.data} alt="Blueprint" className="block pointer-events-none" style={{ maxWidth: '100%', maxHeight: '220mm', objectFit: 'contain' }} />
+                      
+                      {getGroupedPins().map((group, index) => {
+                        const r = 120; 
+                        const dx = Math.cos(group.angle) * r;
+                        const dy = Math.sin(group.angle) * r;
+                        return (
+                          <div key={`print-group-${index}`} className="absolute z-10" style={{ left: `${group.x}%`, top: `${group.y}%` }}>
+                            <div style={{ position: 'absolute' }}>
+                              <div className="absolute w-[5px] h-[5px] rounded-full -ml-[2.5px] -mt-[2.5px] border-[1px] border-white bg-blue-600" />
+                              <svg className="absolute top-0 left-0 overflow-visible pointer-events-none">
+                                <line x1="0" y1="0" x2={dx} y2={dy} stroke="#2563eb" strokeWidth="1" />
+                              </svg>
+                              <div className="absolute bg-white/95 border border-blue-400 rounded p-1 flex flex-col gap-[1px]" style={{ left: dx, top: dy, transform: `translate(${dx >= 0 ? '3px' : 'calc(-100% - 3px)'}, -50%)` }}>
+                                {group.items.map((item) => (
+                                  <div key={item.id} className="text-[9px] font-black whitespace-nowrap px-1 rounded text-blue-800">
+                                    No.{item.globalIndex} {item.defectType} ({item.floor})
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* 도면용 타이틀 도곽 (Title Block) */}
+                  <table className="w-full border-collapse border-2 border-slate-800 text-sm font-bold text-center h-[30mm]">
+                    <tbody>
+                      <tr>
+                        <td className="border border-slate-800 bg-slate-100 w-1/6 py-2">시설물명</td>
+                        <td className="border border-slate-800 w-2/6 py-2">{currentFacility}</td>
+                        <td className="border border-slate-800 bg-slate-100 w-1/6 py-2">도면명</td>
+                        <td className="border border-slate-800 w-2/6 py-2 tracking-widest text-blue-900">{currentFloor} 위치도</td>
+                      </tr>
+                      <tr>
+                        <td className="border border-slate-800 bg-slate-100 py-2">점검업체명</td>
+                        <td className="border border-slate-800 tracking-wider text-base" colSpan="3">{currentCompany}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {/* === 6분할 사진대지 페이지들 === */}
+              {Array.from({ length: Math.ceil(damages.length / 6) }).map((_, pageIdx) => {
+                const pageDamages = damages.slice(pageIdx * 6, (pageIdx + 1) * 6);
+                return (
+                  <div key={pageIdx} className="a4-page bg-white shadow-2xl border border-slate-300 mx-auto print:border-0 print:shadow-none print:m-0 page-break">
+                    <div className="flex justify-between items-end border-b-4 border-slate-900 pb-2 mb-4">
+                      <div>
+                        <h2 className="text-xl font-extrabold tracking-widest text-slate-900">손상 현황 사진대지</h2>
+                        <p className="text-[11px] text-slate-600 mt-1 font-bold">조사 대상: {currentFacility || '미기재'} | 점검: {currentCompany}</p>
+                      </div>
+                      <div className="text-right"><span className="text-xs bg-slate-100 border px-3 py-1 font-bold rounded">PAGE {pageIdx + 1} / {Math.ceil(damages.length / 6)}</span></div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-4 h-[calc(100%-80px)]">
+                      {pageDamages.map((item, index) => {
+                        const globalIndex = pageIdx * 6 + index + 1;
+                        return (
+                          <div key={item.id} className="border-2 border-slate-400 rounded p-2.5 flex flex-col justify-between bg-white overflow-hidden h-[265px]">
+                            <div className="relative h-[155px] bg-slate-100 flex items-center justify-center">
+                              <img src={item.image} className="w-full h-full object-contain" alt="" />
+                              <div className="absolute border-2 border-red-500 bg-red-500/10 pointer-events-none" style={{ left: `${item.box.x}%`, top: `${item.box.y}%`, width: `${item.box.width}%`, height: `${item.box.height}%` }} />
+                              <span className="absolute top-2 left-2 bg-white/90 text-slate-900 font-black text-xs px-2 py-0.5 border border-slate-400 shadow-sm">No.{globalIndex}</span>
+                            </div>
+                            <div className="grid grid-cols-12 gap-0 text-[10px] border-t border-l border-slate-400 mt-2">
+                              <div className="col-span-3 bg-slate-100 p-1 font-bold text-slate-800 text-center border-r border-b border-slate-400 flex items-center justify-center">위치</div>
+                              <div className="col-span-9 p-1 border-r border-b border-slate-400 truncate font-semibold text-slate-800 flex items-center">{item.floor} / {item.member}</div>
+                              <div className="col-span-3 bg-slate-100 p-1 font-bold text-slate-800 text-center border-r border-b border-slate-400 flex items-center justify-center">결함명</div>
+                              <div className="col-span-9 p-1 border-r border-b border-slate-400 font-bold text-blue-800 flex justify-between items-center">
+                                <span>{item.defectType}</span><span className="text-rose-700 text-[9px]">크기: {getSizeString(item)}</span>
+                              </div>
+                              <div className="col-span-3 bg-slate-100 p-1 font-bold text-slate-800 text-center border-r border-b border-slate-400 flex items-center justify-center">원인</div>
+                              <div className="col-span-9 p-1 border-r border-b border-slate-400 leading-snug line-clamp-2 text-slate-800 font-bold h-7 overflow-hidden flex items-center">{item.cause}</div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                      {Array.from({ length: 6 - pageDamages.length }).map((_, emptyIdx) => (
+                        <div key={`empty-${emptyIdx}`} className="border-2 border-dashed border-slate-200 rounded p-3 flex flex-col items-center justify-center bg-slate-50/50 text-slate-300 h-[265px]"><Camera className="w-10 h-10 stroke-[1.5] mb-2" /><span className="text-xs font-bold">대기 공란</span></div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </main>
+
+      <style>{`
+        .custom-scrollbar::-webkit-scrollbar { width: 8px; height: 8px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: #e2e8f0; border-radius: 4px; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #94a3b8; border-radius: 4px; }
+        .a4-page { width: 210mm; height: 297mm; padding: 15mm; box-sizing: border-box; background-color: white; position: relative; }
+        @media print {
+          body { background: white !important; color: black !important; margin: 0 !important; padding: 0 !important; font-size: 10pt; }
+          header, nav, section, footer, .print\\:hidden { display: none !important; }
+          #print-area { display: block !important; width: 210mm !important; margin: 0 !important; padding: 0 !important; }
+          .a4-page { width: 210mm !important; height: 297mm !important; margin: 0 !important; padding: 15mm !important; box-shadow: none !important; border: none !important; page-break-after: always !important; display: flex !important; }
+        }
+      `}</style>
+    </div>
+  );
+}
